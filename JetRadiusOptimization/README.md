@@ -72,8 +72,8 @@ both inclusively and in bins of the truth jet's visible pT, pT(V_T).
 
 ## Jet shapes
 
-The jet-shape variables defined in `Histogram.py` are computed for the truth
-and the matched visible jets, with ΔR in (η, φ) as in `Histogram.py`:
+The jet-shape variables defined in `DS_observables.py` are computed for the truth
+and the matched visible jets, with ΔR in (η, φ) as in `DS_observables.py`:
 
 | Variable | Definition | Computed for |
 |---|---|---|

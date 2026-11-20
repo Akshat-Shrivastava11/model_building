@@ -37,7 +37,7 @@ n_dh and n_full count the dark hadrons of T with visible descendants and the
 complete ones. Truth jets with n_dh = 0 (only invisible decays) are skipped. An
 unmatched truth jet has acceptance = quality = iou = 0 and no purity.
 
-Jet shapes, with the Histogram.py definitions (DeltaR in eta-phi):
+Jet shapes, with the DS_observables.py definitions (DeltaR in eta-phi):
     truth_r90/95/99  radius around the dark-hadron jet axis containing 90/95/99%
                      of pT(V_T), i.e. the inverse of the integrated jet shape
     psi_truth        Psi_T(R) = pT(V_T within R of that axis) / pT(V_T)
@@ -77,7 +77,7 @@ COLUMNS = (
     "event", "truth_jet", "truth_radius", "radius", "matched", "n_dh", "n_full",
     "f_full", "f_partial", "f_nodh", "acceptance", "purity", "quality", "iou",
     "truth_pt", "jet_pt",
-    # jet shapes (Histogram.py): radii containing 90/95/99% of the pT, girth, pT^D, axes
+    # jet shapes (DS_observables.py): radii containing 90/95/99% of the pT, girth, pT^D, axes
     "truth_r90", "truth_r95", "truth_r99", "psi_truth",
     "jet_r90", "jet_r95", "jet_r99", "jet_girth", "jet_ptd", "jet_major", "jet_minor", "jet_nconst",
 )
@@ -190,7 +190,7 @@ def truth_jets(events, masks, truth):
 
 
 def jet_records(constituents, axis=None):
-    """Jets with a Constituents field, as Histogram.py's shape functions expect.
+    """Jets with a Constituents field, as DS_observables.py's shape functions expect.
 
     axis: each jet's four-vector; default is the constituent sum
     """
@@ -198,15 +198,16 @@ def jet_records(constituents, axis=None):
 
 
 def radius_percentile(jets, pct):
-    """DS_observables.calculate_radius for any number of jets per event (it pads every event to two jets)."""
-    r = calculate_radius(jets, pct)
+    """DS_observables.calculate_radius for any number of jets per event: it expects option-type jets and pads every
+    event to two, so the jets are made option-type (pad to 0) and the padding is cut again."""
+    r = calculate_radius(ak.pad_none(jets, 0, axis=1), pct)
     return r[ak.local_index(r, axis=1) < ak.num(jets, axis=1)]
 
 
 def jet_shapes(jets, radii=()):
-    """Per-jet shape variables (lists per event), using the Histogram.py definitions.
+    """Per-jet shape variables (lists per event), using the DS_observables.py definitions.
 
-    DeltaR is in (eta, phi), as in Histogram.py. Jets without constituents give NaN.
+    DeltaR is in (eta, phi), as in DS_observables.py. Jets without constituents give NaN.
     """
     # empty jets (0/0) and rounding in the axes (sqrt of a tiny negative) only give NaN
     with np.errstate(invalid="ignore", divide="ignore"):

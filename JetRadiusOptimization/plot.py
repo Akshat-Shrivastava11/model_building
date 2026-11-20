@@ -67,7 +67,6 @@ from matplotlib.patches import Circle
 import radius
 from common import resolve_models, set_plot_style
 from darkancestry import dark_hadron_ancestry
-from Histogram import radius_percentile
 
 LABELS = {
     "quality": "quality = acceptance $\\times$ purity",
@@ -247,7 +246,7 @@ def truth_views(events, masks, truth):
     })
     views = ak.zip({
         "truth_jet": ak.local_index(jets.pt), "axis": jets, "truth_pt": ak.sum(pt[:, None] * in_truth, axis=-1),
-        **{f"r{p}": radius_percentile(jets, p) for p in radius.SHAPE_PCTS}, "particles": particles,
+        **{f"r{p}": radius.radius_percentile(jets, p) for p in radius.SHAPE_PCTS}, "particles": particles,
     }, depth_limit=2)
     return views[ak.any(in_truth, axis=-1)]
 
@@ -290,7 +289,7 @@ def event_display(events, masks, truth, visible, views, i, title, name):
         matched = radius.jet_records(radius.gather(events.GenCandidate[i : i + 1], visible[r][i : i + 1]))
         jet = matched[0, row["jet"]]
         center = (jet.eta - v.axis.eta, jet.deltaphi(v.axis))
-        j_r95 = radius_percentile(matched, 95)[0, row["jet"]]
+        j_r95 = radius.radius_percentile(matched, 95)[0, row["jet"]]
         circle(ax, center, r, color=color, lw=2, label=f"R = {r}: quality {row['quality']:.2f}, IoU {row['iou']:.2f}")
         circle(ax, center, j_r95, color=color, ls="--", lw=1.2, label=f"   jet $\\Delta R_{{95}}$ = {j_r95:.2f}")
         ax.plot(*center, "o", color=color, ms=5)
