@@ -16,7 +16,7 @@ import pickle
 import numpy as np
 from magiconfig import ArgumentParser, ArgumentDefaultsRawHelpFormatter
 
-from radius import PT_MIN, check_clustering, dark_quark_shapes, event_scan, load, radius_scan
+from radius import PT_MIN, check_clustering, dark_hadron_validation, dark_quark_shapes, event_scan, load, radius_scan
 
 ALWAYS_RADII = (0.8, 1.0)
 
@@ -28,12 +28,19 @@ if __name__ == "__main__":
     parser.add_argument("--pt-min", type=float, default=PT_MIN, help="minimum clustered jet pT [GeV]")
     parser.add_argument("--min-containment", type=float, default=0.95, help="fraction of a dark hadron's visible pT a jet must hold for the dark hadron to be complete in the jet (1 = every visible descendant)")
     parser.add_argument("--quark-max-dr", type=float, default=None, help="for the shower around the dark quarks: drop dark hadrons farther than this from both dark quarks (default: keep all)")
+    parser.add_argument("--shape-radii", type=float, nargs="+", default=np.round(np.arange(0.1, 2.05, 0.1), 1).tolist(), help="initial-quark profile radii, independent of both clustering grids")
     parser.add_argument("-n", "--max-events", type=int, default=None, help="number of events")
     parser.add_argument("--check-clustering", action="store_true", help="first compare our R = 0.8 clustering with the stored GenFatJet and DarkHadronJet")
     args = parser.parse_args()
     # the standard radii 0.8 and 1.0 are always part of both grids
     args.radii = sorted({round(r, 3) for r in args.radii} | set(ALWAYS_RADII))
     args.truth_radii = sorted({round(r, 3) for r in args.truth_radii} | set(ALWAYS_RADII))
+    args.shape_radii = sorted(set(args.shape_radii))
+    if any(not np.isfinite(r) or r <= 0 for r in args.radii + args.truth_radii + args.shape_radii):
+        parser.error("all radii must be finite and positive")
+    if args.quark_max_dr is not None and (not np.isfinite(args.quark_max_dr) or args.quark_max_dr <= 0):
+        parser.error("--quark-max-dr must be finite and positive")
+    profile_fractions = np.round(np.arange(0.1, 1.05, 0.1), 1).tolist()
 
     with open(os.path.join(args.dir, "Meta.pkl"), "rb") as f:
         model = pickle.load(f)
@@ -44,6 +51,8 @@ if __name__ == "__main__":
         for candidates, jets in (("GenCandidate", "GenFatJet"), ("DarkHadronCandidate", "DarkHadronJet")):
             print(jets, check_clustering(events, candidates, jets))
 
+    dh_jets, quark_matches = dark_hadron_validation(
+        events, model["darkQuarkIDs"], args.truth_radii, profile_fractions, args.pt_min, args.quark_max_dr)
     output = {
         "model": model,
         "radii": args.radii,
@@ -54,7 +63,11 @@ if __name__ == "__main__":
                                pt_min=args.pt_min, min_containment=args.min_containment),
         "events": event_scan(events, args.radii, args.truth_radii, pt_min=args.pt_min),
         "quark_max_dr": args.quark_max_dr,
-        "quarks": dark_quark_shapes(events, model["darkQuarkIDs"], args.radii, args.quark_max_dr),
+        "shape_radii": args.shape_radii,
+        "profile_fractions": profile_fractions,
+        "quarks": dark_quark_shapes(events, model["darkQuarkIDs"], args.shape_radii, args.quark_max_dr),
+        "dh_jets": dh_jets,
+        "quark_matches": quark_matches,
     }
     with open(os.path.join(args.dir, "JetRadius.pkl"), "wb") as out:
         pickle.dump(output, out)

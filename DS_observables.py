@@ -178,9 +178,9 @@ def jet_const_cumsum(array):
     global_cumsum = np.cumsum(flat_array)
     offsets = np.zeros(len(flat_counts)+1, dtype=int)
     offsets[1:] = np.cumsum(flat_counts)
-    start_sums = np.zeros_like(global_cumsum)
-    prev_tot = np.zeros(len(flat_counts))
-    prev_tot[1:] = global_cumsum[offsets[1:-1]-1]
+    # Prefix sums also handle empty jets, including an empty first jet.
+    prefix = np.concatenate(([0.0], global_cumsum))
+    prev_tot = prefix[offsets[:-1]]
     subtractions = np.repeat(prev_tot, flat_counts)
     # unflatten in two stages
     per_jet_flat = global_cumsum - subtractions
@@ -188,13 +188,14 @@ def jet_const_cumsum(array):
     return ak.unflatten(jets_unflat, ak.num(counts, axis=1))
 
 
-def calculate_radius(jet12, pct):
+def radius_percentile(jet12, pct):
     """
     Jet shape radius of each jet: the pT-weighted percentile of the DeltaR between the jet and its constituents,
     i.e. the DeltaR within which pct % of the scalar sum of the constituent pT is contained.
-    jet12: the two leading jets of each event, padded to exactly two with None (shape: event -> jet)
+    jet12: arbitrary jet multiplicity per event; missing jets are omitted,
+    empty jets return None. The production wrapper below pads to two.
     """
-    none_mask = ak.is_none(jet12, axis=1)
+    none_mask = ak.is_none(jet12.pt, axis=1)
     const_prop = ak.zip({
         'dr': deltaR(jet12),
         'pt': jet12.Constituents.pt,
@@ -206,7 +207,12 @@ def calculate_radius(jet12, pct):
     total_pt = ak.fill_none(ak.pad_none(cumul_pt, 1, axis=-1)[:, :, -1], 0)
     target_pt = pct/100 * total_pt
     mask_pt = cumul_pt >= target_pt
-    return ak.pad_none(ak.firsts(sorted_prop[mask_pt].dr, axis=-1), target=2, axis=1)
+    return ak.firsts(sorted_prop[mask_pt].dr, axis=-1)
+
+
+def calculate_radius(jet12, pct):
+    """Two-leading-jet interface used by the observables production step."""
+    return ak.pad_none(radius_percentile(jet12, pct), target=2, axis=1)
 
 
 def calculate_shape_substructure(jet12, lund):

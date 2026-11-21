@@ -32,7 +32,10 @@ truth jets.
     divided by mmed when the models have one); msd_vs_r.pdf, the soft-drop
     mass of the two leading jets (divided by mpi); <mjj|mt|msd>_dist_<model>.pdf
     at several R
-  * if the scans have the dark-quark rows (scan.py dark_quark_shapes): the
+  * quark_containment_<model>, quark_radii_vs_pt_<model>: initial-quark extent
+  * dh_jet_profiles_<model>: internal profiles of clustered dark-hadron jets
+  * dh_shower_capture_<model>: recovery of the full quark-assigned shower
+  * with --mass-scaling-diagnostics and dark-quark rows: the
     radius around each dark quark containing 95% of its dark hadrons' pT,
     quark_r95_vs_pt.pdf vs the dark quark's pT, quark_r95_vs_2m_over_pt.pdf
     vs 2M/pT (M: invariant mass of its dark hadrons), and
@@ -67,6 +70,7 @@ from matplotlib.patches import Circle
 import radius
 from common import resolve_models, set_plot_style
 from darkancestry import dark_hadron_ancestry
+from DS_observables import radius_percentile
 
 LABELS = {
     "quality": "quality = acceptance $\\times$ purity",
@@ -246,7 +250,7 @@ def truth_views(events, masks, truth):
     })
     views = ak.zip({
         "truth_jet": ak.local_index(jets.pt), "axis": jets, "truth_pt": ak.sum(pt[:, None] * in_truth, axis=-1),
-        **{f"r{p}": radius.radius_percentile(jets, p) for p in radius.SHAPE_PCTS}, "particles": particles,
+        **{f"r{p}": radius_percentile(jets, p) for p in radius.SHAPE_PCTS}, "particles": particles,
     }, depth_limit=2)
     return views[ak.any(in_truth, axis=-1)]
 
@@ -289,7 +293,7 @@ def event_display(events, masks, truth, visible, views, i, title, name):
         matched = radius.jet_records(radius.gather(events.GenCandidate[i : i + 1], visible[r][i : i + 1]))
         jet = matched[0, row["jet"]]
         center = (jet.eta - v.axis.eta, jet.deltaphi(v.axis))
-        j_r95 = radius.radius_percentile(matched, 95)[0, row["jet"]]
+        j_r95 = radius_percentile(matched, 95)[0, row["jet"]]
         circle(ax, center, r, color=color, lw=2, label=f"R = {r}: quality {row['quality']:.2f}, IoU {row['iou']:.2f}")
         circle(ax, center, j_r95, color=color, ls="--", lw=1.2, label=f"   jet $\\Delta R_{{95}}$ = {j_r95:.2f}")
         ax.plot(*center, "o", color=color, ms=5)
@@ -380,6 +384,89 @@ def _displays(model_dir, title, name, pt_bins, pt_label):
                         f"stacked_{name}_pt{lo:g}-{hi:g}")
 
 
+def containment_plots(scan, title, name):
+    """Keep quark-axis extent, internal DH-jet shape, and full-shower capture distinct."""
+    q = scan.get("quarks", {})
+    bins = list(zip(args.quark_pt_bins[:-1], args.quark_pt_bins[1:]))
+    if not bins or not q:
+        return
+
+    def panels():
+        fig, axes = plt.subplots((len(bins) + 1) // 2, 2, squeeze=False,
+                                 figsize=(12, 3.5 * ((len(bins) + 1) // 2)))
+        for ax in axes.flat[len(bins):]:
+            ax.set_visible(False)
+        return fig, list(axes.flat)[:len(bins)]
+
+    def finish(fig, axes, filename, axis_name):
+        for ax, (lo, hi) in zip(axes, bins):
+            ax.set_title(f"{axis_name} pT {lo:g}-{hi:g} GeV", fontsize=11)
+            ax.xaxis.label.set_size(11)
+            ax.yaxis.label.set_size(11)
+            ax.tick_params(labelsize=10)
+            ax.set_ylim(0, 1.05)
+            if ax.lines:
+                ax.legend(fontsize=8)
+        bound = scan.get("quark_max_dr")
+        note = f"; reference truncated at DeltaR < {bound:g}" if bound is not None else ""
+        fig.suptitle(title + note, fontsize=12)
+        fig.tight_layout(rect=(0, 0, 1, 0.97))
+        save(fig, filename)
+
+    # Keys are read from the table to support older outputs without shape_radii.
+    keys = sorted((k for k in q if k.startswith("psi_")), key=lambda k: float(k[4:]))
+    rs = [float(k[4:]) for k in keys]
+    fig, axes = panels()
+    for ax, (lo, hi) in zip(axes, bins):
+        selected = (q["pt"] >= lo) & (q["pt"] < hi) & (q["n_dh"] > 0)
+        if selected.sum() >= args.min_jets and keys:
+            profile = np.array([q[k][selected] for k in keys])
+            ax.plot(rs, np.mean(profile, axis=1), label=f"mean quark profile ({selected.sum()} showers)")
+            for pct in (90, 95):
+                ax.plot(rs, [np.mean(q[f"r{pct}"][selected] <= r) for r in rs],
+                        label=f"fraction with {pct}% containment")
+        ax.set(xlabel="radius r around initial dark quark", ylabel="containment / passing fraction")
+    finish(fig, axes, f"quark_containment_{name}", "quark")
+
+    fig, ax = plt.subplots()
+    for pct in radius.SHAPE_PCTS:
+        ok = q["n_dh"] > 0
+        ax.plot(*binned_median(q["pt"][ok], q[f"r{pct}"][ok], np.array(args.quark_pt_bins), args.min_jets),
+                label=f"{pct}%")
+    ax.set(xlabel="dark-quark pT [GeV]", ylabel="median containment radius", title=title)
+    ax.legend()
+    save(fig, f"quark_radii_vs_pt_{name}")
+
+    if "dh_jets" not in scan or "quark_matches" not in scan:
+        return
+    j, m = scan["dh_jets"], scan["quark_matches"]
+    fractions = scan["profile_fractions"]
+    fig, axes = panels()
+    for ax, (lo, hi) in zip(axes, bins):
+        for r in scan["truth_radii"]:
+            sel = (j["truth_radius"] == r) & (j["pt"] >= lo) & (j["pt"] < hi)
+            if sel.sum() >= args.min_jets:
+                ax.plot(fractions, [np.nanmean(j[f"psi_{x}"][sel]) for x in fractions],
+                        label=f"R_DH={r:g}, {sel.sum()} jets")
+        ax.set(xlabel="r / R_DH", ylabel="mean internal DH-jet profile")
+    finish(fig, axes, f"dh_jet_profiles_{name}", "DH jet")
+
+    fig, axes = panels()
+    for ax, (lo, hi) in zip(axes, bins):
+        samples = [((m["truth_radius"] == r) & (m["pt"] >= lo) & (m["pt"] < hi)
+                    & (m["shower_pt"] > 0)) for r in scan["truth_radii"]]
+        for key, text in (("capture", "mean full-shower capture"), ("purity", "mean purity (matched only)")):
+            means = [np.nanmean(m[key][sel]) if sel.sum() >= args.min_jets and np.isfinite(m[key][sel]).any()
+                     else np.nan for sel in samples]
+            ax.plot(scan["truth_radii"], means, label=text)
+        for pct in (90, 95):
+            passing = [np.mean(m["capture"][sel] >= pct / 100) if sel.sum() >= args.min_jets else np.nan
+                       for sel in samples]
+            ax.plot(scan["truth_radii"], passing, label=f"fraction with {pct}% capture")
+        ax.set(xlabel="clustering radius R_DH", ylabel="capture / purity / passing fraction")
+    finish(fig, axes, f"dh_shower_capture_{name}", "quark")
+
+
 def save(fig, name):
     fig.savefig(os.path.join(args.dir, f"{name}.{args.format}"), bbox_inches="tight")
     plt.close(fig)
@@ -396,6 +483,7 @@ if __name__ == "__main__":
     parser.add_argument("--pt-bins", type=float, nargs="+", default=[0, 50, 100, 200, np.inf], help="edges of the truth-jet visible pT bins [GeV]")
     parser.add_argument("--quark-pt-bins", type=float, nargs="+", default=[0, 100, 200, 300, 500, 750, 1000, 1500, 2500], help="edges of the dark-quark pT bins [GeV]")
     parser.add_argument("--min-jets", type=int, default=100, help="fewest truth jets in a pT bin for its best R to be shown")
+    parser.add_argument("--mass-scaling-diagnostics", action="store_true", help="also show empirical 2M/pT correlations; not used to choose R_DH")
     parser.add_argument("--displays", action="store_true", help="also make event displays and stacked truth jets (needs events.root)")
     parser.add_argument("--display-radii", type=float, nargs="+", default=[0.4, 0.8, 1.0, 1.2, 1.6], help="radii R drawn in the displays")
     parser.add_argument("--display-max-events", type=int, default=1000, help="events read for the displays")
@@ -681,9 +769,12 @@ if __name__ == "__main__":
                 legend(ax)
                 save(fig, f"{q}_dist_{args.x}_{scan['model'][args.x]}")
 
-    # shape of the dark-hadron shower around each dark quark (scan.py dark_quark_shapes)
+    for scan in scans:
+        containment_plots(scan, label(scan), f"{args.x}_{scan['model'][args.x]}")
+
+    # Optional empirical mass-width correlations, not a boosted-decay radius prescription.
     with_quarks = [s for s in scans if "quarks" in s]
-    if with_quarks:
+    if with_quarks and args.mass_scaling_diagnostics:
         pt_edges, x_edges = np.array(args.quark_pt_bins), np.linspace(0, 3, 16)
         pt_axis = "dark-quark $p_{\\text{T}}$ [GeV]"
         figs = {name: plt.subplots() for name in ("quark_r95_vs_pt", "quark_r95_vs_2m_over_pt", "quark_r95_ratio_vs_pt")}

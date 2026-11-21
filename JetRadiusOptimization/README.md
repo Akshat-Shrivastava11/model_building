@@ -85,8 +85,8 @@ and the matched visible jets, with ΔR in (η, φ) as in `DS_observables.py`:
 | `jet_major`, `jet_minor` | √eigenvalues of the pT²-weighted (Δη, Δφ) covariance | matched jet J |
 | `jet_nconst` | number of constituents | matched jet J |
 
-Ψ(r) is the integrated jet shape of Seymour [1]: the fraction of the jet's pT
-within r of its axis. The radii are its inverse (Ψ = 0.90, 0.95, 0.99). Following
+These profiles adapt the radial-containment idea of Seymour [1], using scalar
+pT weights and the full assigned particle set as denominator. The radii are its inverse (Ψ = 0.90, 0.95, 0.99). Following
 [1], they are computed over the particles assigned to the jet (or, for the
 truth jet, its visible descendants), not over everything in the cone. The truth
 radii give a geometric containment radius for the dark-hadron jets that can be
@@ -105,27 +105,87 @@ most sensitive to containment are the masses built from the two leading jets
 | `mjj` (truth) | invariant mass of the two leading dark-hadron jets at R_DH (all dark hadrons, including stable ones); approaches m_med when R_DH holds the whole dark shower |
 | `msd1`, `msd2` | soft-drop mass of the leading and subleading visible jet at R (constituents reclustered with Cambridge/Aachen; β = 0, z_cut = 0.1, R0 = R, as in CMS), to compare with the dark-hadron mass |
 
-## Shower around the dark quarks
+## Choosing R_DH: shower extent, then clustered-jet validation
 
-To choose R_DH from the jet shape, as for a quark or gluon jet in the SM, `scan.py` also stores the shape of the
-dark-hadron shower around each of the two dark quarks of the hard process (`radius.dark_quark_shapes`):
+First measure the dark-hadron shower around its initiating quark, without choosing
+an anti-kT radius. Then validate candidate R_DH values using clustered dark-hadron
+jets. Optimize the visible radius R only after choosing the DH reference. Truth
+m_jj is a cross-check, not the criterion for choosing R_DH. No universal radius
+or boosted-decay scaling is assumed.
 
-- the axes are the two dark quarks of the mediator decay (`GenParticle` with |PID| in `darkQuarkIDs` from
-  `Meta.pkl` and Pythia status 23);
-- every dark hadron (`DarkHadronCandidate`, stable ones included) is assigned to the nearer dark quark in
-  (η, φ); with `--quark-max-dr`, dark hadrons farther than that from both quarks are dropped.
+### Initial-quark containment
 
-One row per dark quark:
+`dark_quark_shapes` uses the two status-23 dark quarks (`darkQuarkIDs` from
+Meta.pkl). Each DarkHadronCandidate, including stable/invisible hadrons, goes to
+the nearer quark in (eta, phi); exact ties go to quark 0. Events without exactly
+two such quarks are skipped. The `quarks` table stores event/quark indices, quark
+pT and eta, assigned hadron count and invariant mass, R90/95/99, and `psi_<r>`:
+
+    Psi_q(r) = sum pT(assigned DH within r of quark) / sum pT(all assigned DH)
+
+`--shape-radii` sets this measurement grid independently of the clustering
+radii. The denominator is fixed across the radius scan. `--quark-max-dr` is an
+optional truncation study: it drops hadrons outside that distance from both
+quarks and renormalizes the reference; it cannot demonstrate full-shower
+containment. Its default is unbounded. This nearest-axis partition is a truth
+reference, not an exact quark-by-quark ancestry assignment.
+
+### Clustered dark-hadron jets
+
+`dark_hadron_validation` clusters all DarkHadronCandidate at each R_DH, with the
+same pT threshold as the visible study, in events with two reference quarks.
+The `dh_jets` table describes the **dark hadrons themselves**, not their visible
+descendants (the older `truth_r95` variable describes visible descendants).
+The axis is the summed constituent four-vector. At x = r/R_DH:
+
+    psi_<x> = sum pT(jet-assigned DH within x*R_DH) / sum pT(jet-assigned DH within R_DH)
+
+This follows Seymour [1], Eq. (17), using pT instead of E_T. For massive dark
+hadrons these weights differ; the pT convention is used consistently for both
+measurements. The profile uses only jet-assigned particles and equals one at
+x=1 when its denominator is nonzero. `outside_fraction` records the fraction
+of all jet-constituent pT outside R_DH. `r90/95/99` instead normalize to **all**
+jet constituents. Each row also stores event, jet index, R_DH, vector pT, eta,
+and scalar constituent pT (`sumpt`).
+
+An internal profile can look contained while the jet misses much of its parent
+shower. Therefore the separate `quark_matches` table matches the fixed quark
+partitions one-to-one to DH jets by maximum total shared scalar pT:
 
 | Column | Definition |
 |---|---|
-| `pt`, `eta` | the dark quark's pT and η |
-| `n_dh`, `mass` | the number of its dark hadrons and their invariant mass M (the mass of the dark shower, not the dark-hadron mass m_π) |
-| `r90`, `r95`, `r99` | radius around the dark quark containing 90/95/99% of its dark hadrons' pT (`radius_percentile`, as for the jets above) |
-| `psi_<r>` | the integrated jet shape Ψ(r) of its dark hadrons at each scanned R |
+| `shower_pt` | scalar pT of the full assigned DH set S, independent of R_DH |
+| `capture` | pT(S intersect J) / pT(S) |
+| `missed` | 1 - capture (includes particles in other jets or below the jet threshold) |
+| `purity` | pT(S intersect J) / pT(J) |
+| `axis_dr` | distance between initial quark and matched jet |
+| `n_contributing_jets` | number of accepted DH jets with positive shared pT |
+| `shared_best_jet` | both showers prefer the same positive-overlap jet before one-to-one matching |
 
-`plot.py` shows ΔR95 vs the dark quark's pT and vs 2M/pT, and ΔR95 · pT / 2M vs pT, the boosted-object scaling
-R ≈ 2m/pT with the shower mass M in place of a particle mass.
+Rows also store event/quark indices, quark pT/eta, R_DH, matched jet index and
+`matched`. Nonempty unmatched showers have capture=0 and missed=1; their purity
+and axis displacement are undefined. Empty reference showers have undefined
+capture and are excluded from containment efficiencies, but remain in the
+output. Jet index -1 means unmatched. With bounded assignment, excluded hadrons
+still enter clustering and can lower purity.
+
+### Reading the plots
+
+`quark_containment_<model>` shows mean Psi_q and the fraction of nonempty showers
+meeting 90/95% containment, in quark-pT bins. `quark_radii_vs_pt_<model>` shows
+median R90/95/99. `dh_jet_profiles_<model>` shows internal profiles in **DH-jet**
+pT bins. `dh_shower_capture_<model>` shows capture, matched-only purity and the
+fraction meeting 90/95% capture in **quark** pT bins, counting unmatched showers
+as failures. Bins below `--min-jets` are not drawn. These are descriptive curves;
+no uncertainty bands or automatic optimal-radius recommendation are provided.
+
+A median R95 means half the showers meet 95% containment at that radius, not
+that 95% of showers do. Choose the target and passing fraction explicitly, then
+check performance across model points and kinematics. SM comparisons should use
+equivalent particle/axis conventions and matched kinematics; no SM reference is
+generated by these scripts. The invariant shower mass remains a diagnostic:
+`--mass-scaling-diagnostics` enables the empirical 2M/pT plots, without using them
+to select R_DH or interpreting them as a two-body decay prediction.
 
 ## Relation to the literature
 
@@ -183,8 +243,9 @@ python3 JetRadiusOptimization/plot.py -m "models/*" -x rinv --displays
   one row per (event, truth jet, R_DH, R) with the scores, `f_full`,
   `f_partial`, `f_nodh`, `n_dh`, `n_full`, the truth and matched-jet pT, and
   the jet-shape variables above; and one row per (event, R or R_DH) with the
-  number of jets, `mjj`, `mt`, `msd1` and `msd2`. `quarks`: one row per dark quark with the columns
-  of [Shower around the dark quarks](#shower-around-the-dark-quarks).
+  number of jets, `mjj`, `mt`, `msd1` and `msd2`. `quarks`: one row per dark quark; `dh_jets`: one row per clustered dark-hadron jet and R_DH; `quark_matches`: one row per quark and R_DH.
+  `shape_radii` and `profile_fractions` store the respective measurement grids.
+  Older pickles remain plottable but must be regenerated to obtain the new validation tables.
 - `JetRadius_plots/` (from `plot.py`, `--dir`):
 
 | File | Shows |
@@ -197,12 +258,14 @@ python3 JetRadiusOptimization/plot.py -m "models/*" -x rinv --displays
 | `quality_2d_<model>.pdf`, `iou_2d_<model>.pdf` | the mean score over (R_DH, R), with the best R per R_DH marked and the mean truth ΔR₉₀/₉₅/₉₉ drawn |
 | `best_radius_<score>.pdf` | the best-R points of all models overlaid, with the truth ΔR₉₅ (all three for one model) |
 | `best_ratio_<score>.pdf`, `best_ratio_<model>.pdf` | best R / R_DH vs R_DH: per score for all models, and per model for all scores with truth ΔR₉₅,₉₉ / R_DH |
-| `truth_jets_vs_rdh.pdf`, `mjj_truth_vs_rdh.pdf` | inputs for choosing R_DH: truth jets per event, the pT fraction in the two leading ones, and their dijet mass |
+| `truth_jets_vs_rdh.pdf`, `mjj_truth_vs_rdh.pdf` | cross-checks: truth jets per event, the pT fraction in the two leading ones, and their dijet mass |
 | `mjj_vs_r.pdf`, `mt_vs_r.pdf`, `msd_vs_r.pdf`, `<mjj\|mt\|msd>_dist_<model>.pdf` | visible dijet, transverse and soft-drop mass vs R (median, 16–84% range and relative width; m_jj and m_T divided by m_med, m_SD by the dark-hadron mass m_π = m_ρ, when known) and their distributions at several R |
 | `<quantity>_dist_<model>.pdf` | distributions of the scores, Ψ_T and the jet shapes at several R (`--dist-radii`) |
 | `truth_radius_dist_<model>.pdf`, `truth_r<pct>_by_rdh_<model>.pdf` | distributions of the truth ΔR₉₀/₉₅/₉₉, and of each at several R_DH (`--dist-truth-radii`) |
 | `truth_radius_vs_rdh.pdf` | mean truth ΔR₉₀/₉₅/₉₉ vs R_DH |
-| `quark_r95_vs_pt.pdf`, `quark_r95_vs_2m_over_pt.pdf`, `quark_r95_ratio_vs_pt.pdf` | median ΔR95 of the dark hadrons around each dark quark vs its pT (`--quark-pt-bins`) and vs 2M/pT, and ΔR95 · pT / 2M vs pT |
+| `quark_containment_<model>.pdf`, `quark_radii_vs_pt_<model>.pdf` | initial-quark mean profiles, containment efficiencies and median R90/95/99 |
+| `dh_jet_profiles_<model>.pdf`, `dh_shower_capture_<model>.pdf` | internal DH-jet profiles and recovery of the full quark-assigned shower |
+| `quark_r95_vs_pt.pdf`, `quark_r95_vs_2m_over_pt.pdf`, `quark_r95_ratio_vs_pt.pdf` | optional (`--mass-scaling-diagnostics`): median ΔR95 of the dark hadrons around each dark quark vs its pT (`--quark-pt-bins`) and vs 2M/pT, and ΔR95 · pT / 2M vs pT |
 | `event_<i>_<model>.pdf` (`--displays`) | one event per truth-pT bin: particles around the leading truth jet by origin, its truth ΔR₉₀/₉₅/₉₉, and the matched jet at each R (`--display-radii`) with its own ΔR₉₅ |
 | `stacked_<model>[_pt<bin>].pdf` (`--displays`) | all truth jets stacked around their axes, one image per particle origin (this truth jet's dark hadrons, other dark hadrons, ISR/UE), and pT vs ΔR stacked by origin; inclusive and per truth-pT bin |
 
@@ -216,6 +279,20 @@ momenta, while we cluster the float32 values stored in the file. A mismatched
 event whose clustering changes when the inputs are nudged by a relative 1e-6 is
 counted in `unstable_jets`; anything else is counted in `mismatched_jets`,
 which should be 0.
+
+## Validation of the containment implementation
+
+With the repository environment active (`source init.sh`):
+
+```bash
+python3 -m unittest discover -s JetRadiusOptimization/tests -v
+```
+
+The tests exercise separated, split, merged and unmatched showers; fixed
+normalization with bounded references; internal profile normalization; empty
+showers and missing axes; wrapped azimuths; and the shared percentile helper.
+A small local Delphes sample should additionally be scanned and plotted before
+launching a full model campaign. This PR does not claim an optimized radius.
 
 ## Known limitations / follow-ups
 

@@ -66,7 +66,7 @@ from scipy.optimize import linear_sum_assignment
 
 from common import DelphesSchema2, get_constituents_kernel, load_events
 from darkancestry import dark_hadron_ancestry
-from DS_observables import calc_axis1_axis2, calculate_girth, calculate_ptD, calculate_radius
+from DS_observables import calc_axis1_axis2, calculate_girth, calculate_ptD, radius_percentile
 
 # same as GenFatJet and DarkHadronJet in cards/delphes_card_CMS.tcl
 PT_MIN = 15.0
@@ -197,13 +197,6 @@ def jet_records(constituents, axis=None):
     return ak.with_field(ak.sum(constituents, axis=-1) if axis is None else axis, constituents, "Constituents")
 
 
-def radius_percentile(jets, pct):
-    """DS_observables.calculate_radius for any number of jets per event: it expects option-type jets and pads every
-    event to two, so the jets are made option-type (pad to 0) and the padding is cut again."""
-    r = calculate_radius(ak.pad_none(jets, 0, axis=1), pct)
-    return r[ak.local_index(r, axis=1) < ak.num(jets, axis=1)]
-
-
 def jet_shapes(jets, radii=()):
     """Per-jet shape variables (lists per event), using the DS_observables.py definitions.
 
@@ -227,14 +220,8 @@ def jet_shapes(jets, radii=()):
 HARD_STATUS = 23
 
 
-def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
-    """Shape of the dark-hadron shower around each of the two dark quarks of the hard process, as numpy columns.
-
-    Every dark hadron (DarkHadronCandidate, stable ones included) is assigned to the nearer dark quark in (eta, phi),
-    and dropped if max_dr is given and both quarks are farther. One row per dark quark: its pt and eta; n_dh and mass,
-    the number and invariant mass of its dark hadrons; r90, r95, r99, the radius around the quark containing that
-    percentage of their pT; psi_<r>, the integrated jet shape Psi(r). Events without exactly two such quarks are skipped.
-    """
+def dark_quark_assignment(events, quark_ids, max_dr=None):
+    """Shared reference partition, independent of the clustered radius. -1 means excluded."""
     gen = events.GenParticle
     is_quark = ak.unflatten(np.isin(np.abs(ak.flatten(gen.PID)), quark_ids), ak.num(gen)) & (gen.Status == HARD_STATUS)
     two = ak.to_numpy(ak.sum(is_quark, axis=1) == 2)
@@ -243,11 +230,27 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
     dr = pairs["0"].deltaR(pairs["1"])
     nearest = ak.argmin(dr, axis=-1)
     near = True if max_dr is None else ak.min(dr, axis=-1) < max_dr
-    constituents = ak.concatenate([hadrons[(nearest == k) & near][:, None] for k in (0, 1)], axis=1)
+    assignment = nearest if max_dr is None else ak.where(near, nearest, -1)
+    return np.flatnonzero(two), quarks, hadrons, assignment
+
+
+def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
+    """Shape of the dark-hadron shower around each of the two dark quarks of the hard process, as numpy columns.
+
+    Every dark hadron (DarkHadronCandidate, stable ones included) is assigned to the nearer dark quark in (eta, phi),
+    and dropped if max_dr is given and both quarks are farther. One row per dark quark: its pt and eta; n_dh and mass,
+    the number and invariant mass of its dark hadrons; r90, r95, r99, the radius around the quark containing that
+    percentage of their pT; psi_<r>, the integrated jet shape Psi(r). Events without exactly two such quarks are skipped.
+    """
+    event_ids, quarks, hadrons, assignment = dark_quark_assignment(events, quark_ids, max_dr)
+    if not len(event_ids):
+        names = ("event", "quark", "pt", "eta", "n_dh", "mass", "r90", "r95", "r99")
+        return {k: np.array([], dtype=float) for k in names + tuple(f"psi_{r}" for r in radii)}
+    constituents = ak.concatenate([hadrons[assignment == k][:, None] for k in (0, 1)], axis=1)
     shapes = jet_shapes(jet_records(constituents, axis=quarks), radii)
     columns = {
-        "event": np.repeat(np.flatnonzero(two), 2),
-        "quark": np.tile([0, 1], int(two.sum())),
+        "event": np.repeat(event_ids, 2),
+        "quark": np.tile([0, 1], len(event_ids)),
         "pt": ak.flatten(quarks.pt),
         "eta": ak.flatten(quarks.eta),
         "n_dh": ak.flatten(ak.num(constituents, axis=-1)),
@@ -255,6 +258,82 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
     }
     columns.update({k: np.ravel(v) for k, v in shapes.items() if k in ("r90", "r95", "r99") or k.startswith("psi_")})
     return {k: np.asarray(v, dtype=float) for k, v in columns.items()}
+
+
+def shower_match_metrics(pt, assignment, jets):
+    """Match two fixed shower sets to DH jets by maximum total shared scalar pT.
+
+    Zero-overlap matches count as unmatched. Empty reference showers have undefined
+    capture; nonempty unmatched showers have zero capture. Assignment -1 is allowed.
+    """
+    own = np.array([assignment == k for k in (0, 1)])
+    total = own @ pt
+    members = np.zeros((len(jets), len(pt)), dtype=bool)
+    for j, idx in enumerate(jets):
+        members[j, idx] = True
+    overlap = (own * pt) @ members.T
+    jet_pt = members @ pt
+    match = dict(zip(*linear_sum_assignment(-overlap))) if overlap.size else {}
+    best = np.argmax(overlap, axis=1) if len(jets) else [-1, -1]
+    shared_best = bool(len(jets) and best[0] == best[1] and np.all(overlap[:, best[0]] > 0))
+    rows = []
+    for k in (0, 1):
+        j = match.get(k, -1)
+        if j >= 0 and overlap[k, j] <= 0:
+            j = -1
+        capture = overlap[k, j] / total[k] if j >= 0 else (0.0 if total[k] > 0 else np.nan)
+        rows.append(dict(quark=k, jet=j, matched=int(j >= 0), shower_pt=total[k],
+                         capture=capture, missed=1 - capture,
+                         purity=overlap[k, j] / jet_pt[j] if j >= 0 else np.nan,
+                         n_contributing_jets=int(np.count_nonzero(overlap[k] > 0)),
+                         shared_best_jet=int(shared_best)))
+    return rows
+
+
+def dark_hadron_validation(events, quark_ids, truth_radii, profile_fractions, pt_min=PT_MIN, max_dr=None):
+    """DH-only clustered shapes and capture of the fixed quark-assigned shower.
+
+    psi_<x> uses jet-assigned hadrons inside x*R_DH, normalized to those inside
+    R_DH (Seymour-style, with pT weights). r90/95/99 use ALL jet constituents.
+    The capture denominator is the FULL assigned shower, independent of R_DH.
+    """
+    event_ids, quarks, hadrons, assignment = dark_quark_assignment(events, quark_ids, max_dr)
+    jet_columns = ("event", "jet", "truth_radius", "pt", "eta", "sumpt", "outside_fraction",
+                   "r90", "r95", "r99") + tuple(f"psi_{x}" for x in profile_fractions)
+    match_columns = ("event", "quark", "truth_radius", "pt", "eta", "jet", "matched", "shower_pt",
+                     "capture", "missed", "purity", "axis_dr", "n_contributing_jets", "shared_best_jet")
+    jet_rows, match_rows = [], []
+    if len(event_ids):
+        for r in truth_radii:
+            indices = cluster(hadrons, r, pt_min)
+            jets = jet_records(gather(hadrons, indices))
+            shapes = jet_shapes(jets)
+            distances = jets.deltaR(jets.Constituents)
+            weights = jets.Constituents.pt
+            total = ak.sum(weights, axis=-1)
+            inside = ak.sum(weights * (distances < r), axis=-1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                profiles = {x: ak.to_list(ak.sum(weights * (distances < x * r), axis=-1) / inside)
+                            for x in profile_fractions}
+                outside = ak.to_list(1 - inside / total)
+            for i, event_id in enumerate(event_ids):
+                for j in range(len(jets[i])):
+                    row = dict(event=event_id, jet=j, truth_radius=r, pt=float(jets[i, j].pt),
+                               eta=float(jets[i, j].eta), sumpt=float(total[i, j]),
+                               outside_fraction=outside[i][j])
+                    row.update({f"r{p}": shapes[f"r{p}"][i][j] for p in SHAPE_PCTS})
+                    row.update({f"psi_{x}": profiles[x][i][j] for x in profile_fractions})
+                    jet_rows.append(row)
+                rows = shower_match_metrics(ak.to_numpy(hadrons[i].pt), ak.to_numpy(assignment[i]),
+                                            ak.to_list(indices[i]))
+                for row in rows:
+                    k, j = row["quark"], row["jet"]
+                    row.update(event=event_id, truth_radius=r, pt=float(quarks[i, k].pt),
+                               eta=float(quarks[i, k].eta),
+                               axis_dr=float(quarks[i, k].deltaR(jets[i, j])) if j >= 0 else np.nan)
+                    match_rows.append(row)
+    columns = lambda rows, names: {c: np.asarray([row[c] for row in rows], dtype=float) for c in names}
+    return columns(jet_rows, jet_columns), columns(match_rows, match_columns)
 
 
 def radius_scan(events, radii, truth_radii=(0.8,), pt_min=PT_MIN, min_containment=0.95):
