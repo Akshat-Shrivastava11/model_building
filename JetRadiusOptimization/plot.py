@@ -384,6 +384,58 @@ def _displays(model_dir, title, name, pt_bins, pt_label):
                         f"stacked_{name}_pt{lo:g}-{hi:g}")
 
 
+def shower_mass_heatmaps(scans):
+    """Pooled quark-level R95 vs 2M/pT, matching the existing DH scaling heatmap.
+
+    Keep bounded and unbounded references separate. Counts are unweighted quarks,
+    so samples with more events contribute more. The diagonal is only a guide.
+    """
+    groups = {}
+    for scan in scans:
+        if "quarks" in scan:
+            groups.setdefault(scan.get("quark_max_dr"), []).append(scan)
+    for bound, group in groups.items():
+        xs, ys = [], []
+        for scan in group:
+            q = scan["quarks"]
+            ok = ((q["pt"] > 0) & (q["mass"] > 0) & (q["n_dh"] > 0)
+                  & np.isfinite(q["pt"]) & np.isfinite(q["mass"]) & np.isfinite(q["r95"]))
+            xs.append(2 * q["mass"][ok] / q["pt"][ok])
+            ys.append(q["r95"][ok])
+        x, y = np.concatenate(xs), np.concatenate(ys)
+        if not len(x):
+            continue
+        xb, yb = np.linspace(0, 3, 31), np.linspace(0, 3.2, 33)
+        counts, _, _ = np.histogram2d(x, y, bins=(xb, yb))
+        fig, ax = plt.subplots(figsize=(10, 8))
+        mesh = ax.pcolormesh(xb, yb, np.ma.masked_less(counts.T, 1), cmap="Blues",
+                             norm=LogNorm(vmin=1, vmax=max(2, counts.max())))
+        fig.colorbar(mesh, ax=ax, label="dark quarks (pooled counts)")
+        centers = (xb[1:] + xb[:-1]) / 2
+        medians, means = [], []
+        for i, (lo, hi) in enumerate(zip(xb[:-1], xb[1:])):
+            sel = (x >= lo) & ((x <= hi) if i == len(centers) - 1 else (x < hi))
+            medians.append(np.median(y[sel]) if sel.sum() >= args.min_jets else np.nan)
+            means.append(np.mean(y[sel]) if sel.sum() >= args.min_jets else np.nan)
+        ax.plot(centers, medians, "o-", color="C3", label="median", ms=4)
+        ax.plot(centers, means, "s--", color="C1", label="mean", ms=4)
+        ax.plot([0, 3], [0, 3], ":", color="k", label="y = x (reference only)")
+        ax.set(xlabel=r"$2M/p_{\mathrm{T},q}$", ylabel=r"$\Delta R_{95}$ of dark hadrons",
+               xlim=(0, 3), ylim=(0, 3.2))
+        assignment = "unbounded nearest-quark assignment" if bound is None else f"assignment bounded at {bound:g}"
+        ax.set_title(f"{args.x} scan; {len(group)} inputs; {assignment}", fontsize=12)
+        outside = len(x) - int(counts.sum())
+        ax.text(.03, .97, "M: invariant mass of assigned dark hadrons\n"
+                "axis and pT: initial dark quark\n"
+                f"{len(x)} quarks; {outside} outside displayed window\n"
+                "Empirical correlation; not a radius-selection rule",
+                transform=ax.transAxes, va="top", fontsize=10)
+        ax.legend(loc="lower right", fontsize=11)
+        fig.tight_layout()
+        suffix = "" if len(groups) == 1 else ("_unbounded" if bound is None else f"_bounded_{bound:g}")
+        save(fig, f"dR95_vs_2MpT_{args.x}{suffix}")
+
+
 def containment_plots(scan, title, name):
     """Keep quark-axis extent, internal DH-jet shape, and full-shower capture distinct."""
     q = scan.get("quarks", {})
@@ -507,6 +559,7 @@ if __name__ == "__main__":
     set_plot_style()
     plt.rcParams["axes.prop_cycle"] = STYLE_CYCLE
     os.makedirs(args.dir, exist_ok=True)
+    shower_mass_heatmaps(scans)
     # DH-only outputs intentionally omit visible metrics and event mass tables.
     # Mixed old/new inputs can still all contribute to the DH-stage plots.
     if args.dh_only or any("metrics" not in s for s in scans):
