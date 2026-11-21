@@ -1,10 +1,12 @@
 # Jet radius optimization
 
-Which jet radius best reconstructs the dark shower, at different stages of the
-shower? The study looks at jets of **dark hadrons** at radius R_DH (the truth
-jets) and jets of **visible particles** at radius R. For each R_DH it asks which
-R best reconstructs the dark-hadron jets. It is built on the dark-hadron
-ancestry in `darkancestry.py`.
+The current focus is choosing **R_DH**, the dark-hadron jet radius. First measure
+the shower extent around the initial dark quark; then validate candidate radii
+with clustered dark-hadron jets. Run both steps with `--dh-only`, as described
+in [Choosing R_DH](#choosing-r_dh-shower-extent-then-clustered-jet-validation).
+
+The existing full workflow also scans the visible-jet radius R for a chosen
+R_DH, using `darkancestry.py`. That is a subsequent stage of the study.
 
 ## Definitions: two stages of the shower
 
@@ -112,6 +114,24 @@ an anti-kT radius. Then validate candidate R_DH values using clustered dark-hadr
 jets. Optimize the visible radius R only after choosing the DH reference. Truth
 m_jj is a cross-check, not the criterion for choosing R_DH. No universal radius
 or boosted-decay scaling is assumed.
+
+Start with the DH-only workflow:
+
+```bash
+python3 JetRadiusOptimization/scan.py -d models/<model> --dh-only --truth-radii 0.4 0.6 0.8 1.0 1.2 1.5 2.0
+python3 JetRadiusOptimization/plot.py -m "models/*" -x mmed --dh-only --dir DHRadius_plots
+```
+
+This writes `JetRadiusDH.pkl` and produces only the quark-containment and
+clustered-DH validation plots. It does not calculate visible-jet matching,
+visible-radius scores or event masses. With `--check-clustering`, only the
+stored DarkHadronJet is checked. The separate filename preserves any existing
+full `JetRadius.pkl` output. Plotting with `--dh-only` prefers JetRadiusDH.pkl
+and falls back to a full scan; without it the preference is reversed. If any
+input lacks visible metrics, plotting is restricted to the DH stage.
+
+The full visible-radius workflow remains available for the later stage by
+omitting `--dh-only`. No visible-radius optimization is needed to choose R_DH.
 
 ### Initial-quark containment
 

@@ -484,6 +484,7 @@ if __name__ == "__main__":
     parser.add_argument("--quark-pt-bins", type=float, nargs="+", default=[0, 100, 200, 300, 500, 750, 1000, 1500, 2500], help="edges of the dark-quark pT bins [GeV]")
     parser.add_argument("--min-jets", type=int, default=100, help="fewest truth jets in a pT bin for its best R to be shown")
     parser.add_argument("--mass-scaling-diagnostics", action="store_true", help="also show empirical 2M/pT correlations; not used to choose R_DH")
+    parser.add_argument("--dh-only", action="store_true", help="plot only quark containment and clustered DH validation (also works on full scans)")
     parser.add_argument("--displays", action="store_true", help="also make event displays and stacked truth jets (needs events.root)")
     parser.add_argument("--display-radii", type=float, nargs="+", default=[0.4, 0.8, 1.0, 1.2, 1.6], help="radii R drawn in the displays")
     parser.add_argument("--display-max-events", type=int, default=1000, help="events read for the displays")
@@ -493,7 +494,10 @@ if __name__ == "__main__":
 
     scans = []
     for model_dir in resolve_models(args.models):
-        with open(os.path.join(model_dir, "JetRadius.pkl"), "rb") as f:
+        filename = "JetRadiusDH.pkl" if args.dh_only else "JetRadius.pkl"
+        if not os.path.exists(os.path.join(model_dir, filename)):
+            filename = "JetRadius.pkl" if args.dh_only else "JetRadiusDH.pkl"
+        with open(os.path.join(model_dir, filename), "rb") as f:
             scans.append(dict(pickle.load(f), dir=model_dir))
     scans.sort(key=lambda s: s["model"][args.x])
 
@@ -503,6 +507,12 @@ if __name__ == "__main__":
     set_plot_style()
     plt.rcParams["axes.prop_cycle"] = STYLE_CYCLE
     os.makedirs(args.dir, exist_ok=True)
+    # DH-only outputs intentionally omit visible metrics and event mass tables.
+    # Mixed old/new inputs can still all contribute to the DH-stage plots.
+    if args.dh_only or any("metrics" not in s for s in scans):
+        for scan in scans:
+            containment_plots(scan, label(scan), f"{args.x}_{scan['model'][args.x]}")
+        raise SystemExit(0)
     xs = [scan["model"][args.x] for scan in scans]
     at_t = [scan["truth_radii"].index(args.truth_radius) for scan in scans]
     rdh_title = f"truth radius $R_{{\\text{{DH}}}}$ = {args.truth_radius}"

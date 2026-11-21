@@ -1,7 +1,7 @@
 """Run the jet-radius scan for one generated model.
 
 Reads events.root and Meta.pkl from a model directory made by run_model and
-writes JetRadius.pkl next to them: the model metadata, one row of metrics
+writes JetRadius.pkl (JetRadiusDH.pkl with --dh-only) next to them: the model metadata, one row of metrics
 per (event, truth jet, truth radius, radius), one row per event and radius for
 the dijet system, and one row per dark quark for the shape of the dark-hadron
 shower around it, as defined in radius.py.
@@ -29,6 +29,7 @@ if __name__ == "__main__":
     parser.add_argument("--min-containment", type=float, default=0.95, help="fraction of a dark hadron's visible pT a jet must hold for the dark hadron to be complete in the jet (1 = every visible descendant)")
     parser.add_argument("--quark-max-dr", type=float, default=None, help="for the shower around the dark quarks: drop dark hadrons farther than this from both dark quarks (default: keep all)")
     parser.add_argument("--shape-radii", type=float, nargs="+", default=np.round(np.arange(0.1, 2.05, 0.1), 1).tolist(), help="initial-quark profile radii, independent of both clustering grids")
+    parser.add_argument("--dh-only", action="store_true", help="study R_DH only: quark profiles and DH-jet validation, without visible jets or mass diagnostics")
     parser.add_argument("-n", "--max-events", type=int, default=None, help="number of events")
     parser.add_argument("--check-clustering", action="store_true", help="first compare our R = 0.8 clustering with the stored GenFatJet and DarkHadronJet")
     args = parser.parse_args()
@@ -49,6 +50,8 @@ if __name__ == "__main__":
         events = events[: args.max_events]
     if args.check_clustering:
         for candidates, jets in (("GenCandidate", "GenFatJet"), ("DarkHadronCandidate", "DarkHadronJet")):
+            if args.dh_only and candidates == "GenCandidate":
+                continue
             print(jets, check_clustering(events, candidates, jets))
 
     dh_jets, quark_matches = dark_hadron_validation(
@@ -59,9 +62,7 @@ if __name__ == "__main__":
         "truth_radii": args.truth_radii,
         "pt_min": args.pt_min,
         "min_containment": args.min_containment,
-        "metrics": radius_scan(events, args.radii, truth_radii=args.truth_radii,
-                               pt_min=args.pt_min, min_containment=args.min_containment),
-        "events": event_scan(events, args.radii, args.truth_radii, pt_min=args.pt_min),
+        "dh_only": args.dh_only,
         "quark_max_dr": args.quark_max_dr,
         "shape_radii": args.shape_radii,
         "profile_fractions": profile_fractions,
@@ -69,5 +70,10 @@ if __name__ == "__main__":
         "dh_jets": dh_jets,
         "quark_matches": quark_matches,
     }
-    with open(os.path.join(args.dir, "JetRadius.pkl"), "wb") as out:
+    if not args.dh_only:
+        output["metrics"] = radius_scan(events, args.radii, truth_radii=args.truth_radii,
+                                        pt_min=args.pt_min, min_containment=args.min_containment)
+        output["events"] = event_scan(events, args.radii, args.truth_radii, pt_min=args.pt_min)
+    filename = "JetRadiusDH.pkl" if args.dh_only else "JetRadius.pkl"
+    with open(os.path.join(args.dir, filename), "wb") as out:
         pickle.dump(output, out)
