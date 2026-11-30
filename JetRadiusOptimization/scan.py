@@ -66,7 +66,7 @@ if __name__ == "__main__":
         "quark_max_dr": args.quark_max_dr,
         "shape_radii": args.shape_radii,
         "profile_fractions": profile_fractions,
-        "quarks": dark_quark_shapes(events, model["darkQuarkIDs"], args.shape_radii, args.quark_max_dr),
+        "quarks": dark_quark_shapes(events, model["darkQuarkIDs"], args.shape_radii, args.quark_max_dr, visible=True),
         "dh_jets": dh_jets,
         "quark_matches": quark_matches,
     }

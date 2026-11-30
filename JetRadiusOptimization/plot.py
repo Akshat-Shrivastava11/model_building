@@ -35,12 +35,6 @@ truth jets.
   * quark_containment_<model>, quark_radii_vs_pt_<model>: initial-quark extent
   * dh_jet_profiles_<model>: internal profiles of clustered dark-hadron jets
   * dh_shower_capture_<model>: recovery of the full quark-assigned shower
-  * with --mass-scaling-diagnostics and dark-quark rows: the
-    radius around each dark quark containing 95% of its dark hadrons' pT,
-    quark_r95_vs_pt.pdf vs the dark quark's pT, quark_r95_vs_2m_over_pt.pdf
-    vs 2M/pT (M: invariant mass of its dark hadrons), and
-    quark_r95_ratio_vs_pt.pdf, DeltaR_95 * pT / 2M vs pT (medians in bins with
-    at least --min-jets dark quarks)
   * with --displays, for models with a local events.root (first
     --display-max-events events), at --truth-radius:
     event_<i>_<model>.pdf, one event per truth-jet pT bin: the visible
@@ -384,58 +378,6 @@ def _displays(model_dir, title, name, pt_bins, pt_label):
                         f"stacked_{name}_pt{lo:g}-{hi:g}")
 
 
-def shower_mass_heatmaps(scans):
-    """Pooled quark-level R95 vs 2M/pT, matching the existing DH scaling heatmap.
-
-    Keep bounded and unbounded references separate. Counts are unweighted quarks,
-    so samples with more events contribute more. The diagonal is only a guide.
-    """
-    groups = {}
-    for scan in scans:
-        if "quarks" in scan:
-            groups.setdefault(scan.get("quark_max_dr"), []).append(scan)
-    for bound, group in groups.items():
-        xs, ys = [], []
-        for scan in group:
-            q = scan["quarks"]
-            ok = ((q["pt"] > 0) & (q["mass"] > 0) & (q["n_dh"] > 0)
-                  & np.isfinite(q["pt"]) & np.isfinite(q["mass"]) & np.isfinite(q["r95"]))
-            xs.append(2 * q["mass"][ok] / q["pt"][ok])
-            ys.append(q["r95"][ok])
-        x, y = np.concatenate(xs), np.concatenate(ys)
-        if not len(x):
-            continue
-        xb, yb = np.linspace(0, 3, 31), np.linspace(0, 3.2, 33)
-        counts, _, _ = np.histogram2d(x, y, bins=(xb, yb))
-        fig, ax = plt.subplots(figsize=(10, 8))
-        mesh = ax.pcolormesh(xb, yb, np.ma.masked_less(counts.T, 1), cmap="Blues",
-                             norm=LogNorm(vmin=1, vmax=max(2, counts.max())))
-        fig.colorbar(mesh, ax=ax, label="dark quarks (pooled counts)")
-        centers = (xb[1:] + xb[:-1]) / 2
-        medians, means = [], []
-        for i, (lo, hi) in enumerate(zip(xb[:-1], xb[1:])):
-            sel = (x >= lo) & ((x <= hi) if i == len(centers) - 1 else (x < hi))
-            medians.append(np.median(y[sel]) if sel.sum() >= args.min_jets else np.nan)
-            means.append(np.mean(y[sel]) if sel.sum() >= args.min_jets else np.nan)
-        ax.plot(centers, medians, "o-", color="C3", label="median", ms=4)
-        ax.plot(centers, means, "s--", color="C1", label="mean", ms=4)
-        ax.plot([0, 3], [0, 3], ":", color="k", label="y = x (reference only)")
-        ax.set(xlabel=r"$2M/p_{\mathrm{T},q}$", ylabel=r"$\Delta R_{95}$ of dark hadrons",
-               xlim=(0, 3), ylim=(0, 3.2))
-        assignment = "unbounded nearest-quark assignment" if bound is None else f"assignment bounded at {bound:g}"
-        ax.set_title(f"{args.x} scan; {len(group)} inputs; {assignment}", fontsize=12)
-        outside = len(x) - int(counts.sum())
-        ax.text(.03, .97, "M: invariant mass of assigned dark hadrons\n"
-                "axis and pT: initial dark quark\n"
-                f"{len(x)} quarks; {outside} outside displayed window\n"
-                "Empirical correlation; not a radius-selection rule",
-                transform=ax.transAxes, va="top", fontsize=10)
-        ax.legend(loc="lower right", fontsize=11)
-        fig.tight_layout()
-        suffix = "" if len(groups) == 1 else ("_unbounded" if bound is None else f"_bounded_{bound:g}")
-        save(fig, f"dR95_vs_2MpT_{args.x}{suffix}")
-
-
 def containment_plots(scan, title, name):
     """Keep quark-axis extent, internal DH-jet shape, and full-shower capture distinct."""
     q = scan.get("quarks", {})
@@ -481,10 +423,13 @@ def containment_plots(scan, title, name):
     finish(fig, axes, f"quark_containment_{name}", "quark")
 
     fig, ax = plt.subplots()
-    for pct in radius.SHAPE_PCTS:
-        ok = q["n_dh"] > 0
+    ok = q["n_dh"] > 0
+    for pct, color in zip(radius.SHAPE_PCTS, ("C0", "C1", "C2")):
         ax.plot(*binned_median(q["pt"][ok], q[f"r{pct}"][ok], np.array(args.quark_pt_bins), args.min_jets),
-                label=f"{pct}%")
+                color=color, label=f"{pct}%, dark hadrons")
+        if f"vis_r{pct}" in q:
+            ax.plot(*binned_median(q["pt"][ok], q[f"vis_r{pct}"][ok], np.array(args.quark_pt_bins), args.min_jets),
+                    "--", color=color, label=f"{pct}%, their visible descendants")
     ax.set(xlabel="dark-quark pT [GeV]", ylabel="median containment radius", title=title)
     ax.legend()
     save(fig, f"quark_radii_vs_pt_{name}")
@@ -535,7 +480,6 @@ if __name__ == "__main__":
     parser.add_argument("--pt-bins", type=float, nargs="+", default=[0, 50, 100, 200, np.inf], help="edges of the truth-jet visible pT bins [GeV]")
     parser.add_argument("--quark-pt-bins", type=float, nargs="+", default=[0, 100, 200, 300, 500, 750, 1000, 1500, 2500], help="edges of the dark-quark pT bins [GeV]")
     parser.add_argument("--min-jets", type=int, default=100, help="fewest truth jets in a pT bin for its best R to be shown")
-    parser.add_argument("--mass-scaling-diagnostics", action="store_true", help="also show empirical 2M/pT correlations; not used to choose R_DH")
     parser.add_argument("--dh-only", action="store_true", help="plot only quark containment and clustered DH validation (also works on full scans)")
     parser.add_argument("--displays", action="store_true", help="also make event displays and stacked truth jets (needs events.root)")
     parser.add_argument("--display-radii", type=float, nargs="+", default=[0.4, 0.8, 1.0, 1.2, 1.6], help="radii R drawn in the displays")
@@ -559,7 +503,6 @@ if __name__ == "__main__":
     set_plot_style()
     plt.rcParams["axes.prop_cycle"] = STYLE_CYCLE
     os.makedirs(args.dir, exist_ok=True)
-    shower_mass_heatmaps(scans)
     # DH-only outputs intentionally omit visible metrics and event mass tables.
     # Mixed old/new inputs can still all contribute to the DH-stage plots.
     if args.dh_only or any("metrics" not in s for s in scans):
@@ -834,29 +777,6 @@ if __name__ == "__main__":
 
     for scan in scans:
         containment_plots(scan, label(scan), f"{args.x}_{scan['model'][args.x]}")
-
-    # Optional empirical mass-width correlations, not a boosted-decay radius prescription.
-    with_quarks = [s for s in scans if "quarks" in s]
-    if with_quarks and args.mass_scaling_diagnostics:
-        pt_edges, x_edges = np.array(args.quark_pt_bins), np.linspace(0, 3, 16)
-        pt_axis = "dark-quark $p_{\\text{T}}$ [GeV]"
-        figs = {name: plt.subplots() for name in ("quark_r95_vs_pt", "quark_r95_vs_2m_over_pt", "quark_r95_ratio_vs_pt")}
-        for scan, style in zip(with_quarks, styles(len(with_quarks))):
-            q = scan["quarks"]
-            ok = q["n_dh"] > 0
-            pt, r95, x = q["pt"][ok], q["r95"][ok], 2 * q["mass"][ok] / q["pt"][ok]
-            figs["quark_r95_vs_pt"][1].plot(*binned_median(pt, r95, pt_edges, args.min_jets), label=label(scan), **style)
-            figs["quark_r95_vs_2m_over_pt"][1].plot(*binned_median(x, r95, x_edges, args.min_jets), label=label(scan), **style)
-            figs["quark_r95_ratio_vs_pt"][1].plot(*binned_median(pt, r95 / x, pt_edges, args.min_jets), label=label(scan), **style)
-        figs["quark_r95_vs_2m_over_pt"][1].plot(x_edges, x_edges, ":", color="0.5", label="$2M/p_{\\text{T}}$")
-        r95_label = "median $\\Delta R_{95}$ of the dark hadrons"
-        figs["quark_r95_vs_pt"][1].set(xlabel=pt_axis, ylabel=r95_label)
-        figs["quark_r95_vs_2m_over_pt"][1].set(xlabel="$2M/p_{\\text{T}}$", ylabel=r95_label)
-        figs["quark_r95_ratio_vs_pt"][1].set(xlabel=pt_axis, ylabel="median $\\Delta R_{95} \\, p_{\\text{T}} / 2M$", ylim=(0, None))
-        for name, (fig, ax) in figs.items():
-            ax.set_title("dark hadrons around each dark quark, M: their invariant mass" + (f", $\\Delta R$ < {with_quarks[0]['quark_max_dr']}" if with_quarks[0].get("quark_max_dr") else ""), fontsize=12)
-            legend(ax)
-            save(fig, name)
 
     for scan in scans if args.displays else ():
         if os.path.exists(os.path.join(scan["dir"], "events.root")):

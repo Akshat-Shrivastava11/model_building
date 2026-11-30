@@ -234,17 +234,19 @@ def dark_quark_assignment(events, quark_ids, max_dr=None):
     return np.flatnonzero(two), quarks, hadrons, assignment
 
 
-def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
+def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None, visible=False):
     """Shape of the dark-hadron shower around each of the two dark quarks of the hard process, as numpy columns.
 
     Every dark hadron (DarkHadronCandidate, stable ones included) is assigned to the nearer dark quark in (eta, phi),
-    and dropped if max_dr is given and both quarks are farther. One row per dark quark: its pt and eta; n_dh and mass,
-    the number and invariant mass of its dark hadrons; r90, r95, r99, the radius around the quark containing that
-    percentage of their pT; psi_<r>, the integrated jet shape Psi(r). Events without exactly two such quarks are skipped.
+    and dropped if max_dr is given and both quarks are farther. One row per dark quark: its pt and eta; n_dh, the number
+    of its dark hadrons; r90, r95, r99, the radius around the quark containing that percentage of their pT; psi_<r>, the
+    integrated jet shape Psi(r). With visible=True also vis_r90, vis_r95, vis_r99: the same radii for the visible
+    descendants (GenCandidate, darkancestry) of the quark's dark hadrons. Events without exactly two such quarks are skipped.
     """
     event_ids, quarks, hadrons, assignment = dark_quark_assignment(events, quark_ids, max_dr)
+    vis_names = tuple(f"vis_r{pct}" for pct in SHAPE_PCTS) if visible else ()
     if not len(event_ids):
-        names = ("event", "quark", "pt", "eta", "n_dh", "mass", "r90", "r95", "r99")
+        names = ("event", "quark", "pt", "eta", "n_dh", "r90", "r95", "r99") + vis_names
         return {k: np.array([], dtype=float) for k in names + tuple(f"psi_{r}" for r in radii)}
     constituents = ak.concatenate([hadrons[assignment == k][:, None] for k in (0, 1)], axis=1)
     shapes = jet_shapes(jet_records(constituents, axis=quarks), radii)
@@ -254,9 +256,17 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None):
         "pt": ak.flatten(quarks.pt),
         "eta": ak.flatten(quarks.eta),
         "n_dh": ak.flatten(ak.num(constituents, axis=-1)),
-        "mass": ak.flatten(ak.sum(constituents, axis=-1).mass),
     }
     columns.update({k: np.ravel(v) for k, v in shapes.items() if k in ("r90", "r95", "r99") or k.startswith("psi_")})
+    if visible:
+        # bit j of each GenCandidate's mask: descends from DarkHadronCandidate j (same indices as hadrons)
+        masks = dark_hadron_ancestry(events)[event_ids]
+        index = ak.values_astype(ak.local_index(hadrons), np.uint64)
+        descends = [(masks & ak.sum(np.uint64(1) << index[assignment == k], axis=-1)) != 0 for k in (0, 1)]
+        candidates = events.GenCandidate[event_ids]
+        visible_jets = jet_records(ak.concatenate([candidates[d][:, None] for d in descends], axis=1), axis=quarks)
+        columns.update({f"vis_r{pct}": ak.flatten(ak.fill_none(radius_percentile(visible_jets, pct), np.nan))
+                        for pct in SHAPE_PCTS})
     return {k: np.asarray(v, dtype=float) for k, v in columns.items()}
 
 
