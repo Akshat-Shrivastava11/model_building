@@ -1,12 +1,13 @@
 # Jet radius optimization
 
-The current focus is choosing **R_DH**, the dark-hadron jet radius. First measure
-the shower extent around the initial dark quark; then validate candidate radii
-with clustered dark-hadron jets. Run both steps with `--dh-only`, as described
-in [Choosing R_DH](#choosing-r_dh-shower-extent-then-clustered-jet-validation).
+The study chooses **R_DH**, the dark-hadron jet radius, first: measure the
+shower extent around the initial dark quark, then validate candidate radii with
+clustered dark-hadron jets ([Choosing R_DH](#choosing-r_dh-shower-extent-then-clustered-jet-validation)).
+It then scans the visible-jet radius R for a chosen R_DH, using `darkancestry.py`.
 
-The existing full workflow also scans the visible-jet radius R for a chosen
-R_DH, using `darkancestry.py`. That is a subsequent stage of the study.
+- `scan.py` runs both stages on one model and saves every per-jet, per-quark and
+  per-event variable in `JetRadius.pkl` (`--dh-only`: the dark-hadron stage only).
+- `plot.py` compares a few models, one curve per value of a model parameter.
 
 ## Definitions: two stages of the shower
 
@@ -102,10 +103,23 @@ most sensitive to containment are the masses built from the two leading jets
 
 | Variable | Definition |
 |---|---|
+| `pt1`, `pt2`, `eta1`, `eta2`, `deta12` | pT and eta of the two leading jets and \|eta1 − eta2\| (visible at R, truth at R_DH) |
 | `mjj` (visible) | invariant mass of the two leading visible jets at R |
+| `met` | visible rows: generator-level missing pT (`GenMissingET`); truth rows: pT of the summed invisible parts of all dark hadrons |
+| `dphi_min` | smallest \|Δφ\| between the missing pT and the two leading visible jets |
 | `mt` | transverse mass of the dijet system with the generator-level missing pT, mT² = mjj² + 2 (√(mjj² + pT,jj²) MET − **pT,jj** · **MET**), as in the CMS semi-visible jet search |
+| `mt` (truth) | the same with the two leading dark-hadron jets at R_DH holding only the visible parts of their dark hadrons, and as missing pT the invisible parts of all dark hadrons of the event (see below) |
 | `mjj` (truth) | invariant mass of the two leading dark-hadron jets at R_DH (all dark hadrons, including stable ones); approaches m_med when R_DH holds the whole dark shower |
+| `n_jets` | number of jets above the pT threshold at R (visible) or R_DH (truth) |
+| `n_dh` | number of dark hadrons in the event (all, including stable ones) |
 | `msd1`, `msd2` | soft-drop mass of the leading and subleading visible jet at R (constituents reclustered with Cambridge/Aachen; β = 0, z_cut = 0.1, R0 = R, as in CMS), to compare with the dark-hadron mass |
+
+The invisible part of a dark hadron (`invisible_parts`) is its whole four-momentum if it is stable (`stableIDs`
+in Meta.pkl) or decays only to stable particles (π_v → 51 51), zero if it decays to Standard Model
+particles, and, for a dark hadron that decays to dark hadrons (ρ_v → π_v π_v, or the 3-body
+ρ_v → π_v(stable) q q̄), the sum of its stable descendants along the decay chain. The `showers` table
+gives the R_DH-independent reference, per event: `mjj` of all dark hadrons of the two dark-quark showers and
+`mt` of their visible parts with the same missing pT.
 
 ## Choosing R_DH: shower extent, then clustered-jet validation
 
@@ -139,7 +153,7 @@ omitting `--dh-only`. No visible-radius optimization is needed to choose R_DH.
 Meta.pkl). Each DarkHadronCandidate, including stable/invisible hadrons, goes to
 the nearer quark in (eta, phi); exact ties go to quark 0. Events without exactly
 two such quarks are skipped. The `quarks` table stores event/quark indices, quark
-pT and eta, assigned hadron count, R90/95/99, `vis_r90`/`vis_r95`/`vis_r99` (the same
+pT and eta, assigned hadron count, `mass` (invariant mass of the assigned dark hadrons), R90/95/99, `vis_r90`/`vis_r95`/`vis_r99` (the same
 radii for the visible descendants of the assigned dark hadrons, from `darkancestry`,
 still around the quark), and `psi_<r>`:
 
@@ -180,6 +194,8 @@ partitions one-to-one to DH jets by maximum total shared scalar pT:
 | `capture` | pT(S intersect J) / pT(S) |
 | `missed` | 1 - capture (includes particles in other jets or below the jet threshold) |
 | `purity` | pT(S intersect J) / pT(J) |
+| `quality` | capture × purity (0 if unmatched) |
+| `iou` | pT(S intersect J) / pT(S union J) |
 | `axis_dr` | distance between initial quark and matched jet |
 | `n_contributing_jets` | number of accepted DH jets with positive shared pT |
 | `shared_best_jet` | both showers prefer the same positive-overlap jet before one-to-one matching |
@@ -255,6 +271,18 @@ python3 JetRadiusOptimization/plot.py -m "models/*" -x rinv
 
 # also event displays and stacked truth jets (reads events.root again)
 python3 JetRadiusOptimization/plot.py -m "models/*" -x rinv --displays
+
+```
+
+### A grid of models
+
+For a 2D grid of models (e.g. m_med × m_π), scan every model with the full radius grids;
+`JetRadius.pkl` then holds every per-jet, per-quark and per-event variable needed to compare them.
+
+```bash
+# each model: visible R 0.2-2.0 and R_DH 0.4-1.5 in steps of 0.1 (about 1 GB and 15 min per 1000 events);
+# -o writes the scan elsewhere, e.g. when the model directories are read-only
+python3 JetRadiusOptimization/scan.py -d models/<model> --radii $(seq 0.2 0.1 2.0) --truth-radii $(seq 0.4 0.1 1.5)
 ```
 
 ## Output
@@ -263,7 +291,7 @@ python3 JetRadiusOptimization/plot.py -m "models/*" -x rinv --displays
   one row per (event, truth jet, R_DH, R) with the scores, `f_full`,
   `f_partial`, `f_nodh`, `n_dh`, `n_full`, the truth and matched-jet pT, and
   the jet-shape variables above; and one row per (event, R or R_DH) with the
-  number of jets, `mjj`, `mt`, `msd1` and `msd2`. `quarks`: one row per dark quark; `dh_jets`: one row per clustered dark-hadron jet and R_DH; `quark_matches`: one row per quark and R_DH.
+  number of jets, the event's number of dark hadrons, `pt1`, `pt2`, `eta1`, `eta2`, `deta12`, `mjj`, `met`, `mt`, `dphi_min`, `msd1` and `msd2`. `quarks`: one row per dark quark (including `n_dh` and `mass` of its dark hadrons); `dh_jets`: one row per clustered dark-hadron jet and R_DH; `quark_matches`: one row per quark and R_DH; `showers`: one row per event, mT and mjj of the two dark-quark showers.
   `shape_radii` and `profile_fractions` store the respective measurement grids.
   Older pickles remain plottable but must be regenerated to obtain the new validation tables.
 - `JetRadius_plots/` (from `plot.py`, `--dir`):
@@ -309,7 +337,9 @@ python3 -m unittest discover -s JetRadiusOptimization/tests -v
 
 The tests exercise separated, split, merged and unmatched showers; fixed
 normalization with bounded references; internal profile normalization; empty
-showers and missing axes; wrapped azimuths; and the shared percentile helper.
+showers and missing axes; wrapped azimuths; the shared percentile helper; the
+invisible parts of dark hadrons (stable, π_v → 51 51, ρ_v → π_v π_v and the 3-body
+ρ_v → π_v(stable) q q̄); and the transverse mass.
 A small local Delphes sample should additionally be scanned and plotted before
 launching a full model campaign. This PR does not claim an optimized radius.
 

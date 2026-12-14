@@ -43,6 +43,10 @@ class Matching(unittest.TestCase):
         self.assertEqual(rows[1]['capture'], 0.)
         self.assertEqual(rows[1]['jet'], -1)
         self.assertTrue(all(r['shared_best_jet'] for r in rows))
+        # shower 0 shares 100 of the jet's 180: iou = 100 / (100 + 180 - 100), quality = capture * purity
+        self.assertAlmostEqual(rows[0]['iou'], 100/180)
+        self.assertAlmostEqual(rows[0]['quality'], 100/180)
+        self.assertEqual((rows[1]['iou'], rows[1]['quality']), (0., 0.))
 
     def test_excluded_hadron_is_contamination(self):
         row = radius.shower_match_metrics(np.array([60., 40.]), np.array([0, -1]), [[0, 1]])[0]
@@ -115,6 +119,34 @@ class Shapes(unittest.TestCase):
         jets = radius.jet_records(constituents, axes)
         self.assertEqual(ak.to_list(radius_percentile(jets, 90)), [[None], [.5]])
         self.assertEqual(ak.to_list(calculate_radius(jets, 90)), [[None, None], [.5, None]])
+
+
+def decay_events(events):
+    """GenParticle (pid, D1, D2, E along z) per event, and the GenParticle index of each dark-hadron candidate."""
+    gen = ak.Array([[{'PID': p, 'D1': d1, 'D2': d2, 'Px': 0., 'Py': 0., 'Pz': e, 'E': e, 'fUniqueID': i + 1}
+                     for i, (p, d1, d2, e) in enumerate(rows)] for rows, _ in events])
+    hadrons = ak.Array([[{'fUniqueID': i + 1} for i in candidates] for _, candidates in events])
+    return SimpleNamespace(GenParticle=gen, DarkHadronCandidate=hadrons)
+
+
+class Invisible(unittest.TestCase):
+    model = {'stableIDs': [51, 52, 53, 4900210], 'darkHadronIDs': [4900210, 4900111, 4900211, 4900113, 4900213]}
+
+    def test_decay_chains(self):
+        events = decay_events([
+            ([(4900111, 1, 2, 10.), (51, -1, -1, 5.), (51, -1, -1, 5.)], [0]),            # pi_v -> 51 51: all
+            ([(4900213, 1, 2, 30.), (4900211, 3, 4, 12.), (4900111, 5, 6, 18.),           # rho -> pi_inv pi_vis
+              (51, -1, -1, 6.), (51, -1, -1, 6.), (5, -1, -1, 9.), (5, -1, -1, 9.)], [0]),
+            ([(4900113, 1, 3, 30.), (4900210, -1, -1, 8.), (1, -1, -1, 11.), (1, -1, -1, 11.)], [0]),  # 3-body
+            ([(4900210, -1, -1, 7.), (4900111, 2, 3, 20.), (1, -1, -1, 10.), (1, -1, -1, 10.)], [0, 1]),  # stable; visible
+        ])
+        energy = ak.to_list(radius.invisible_parts(events, self.model).E)
+        self.assertEqual(energy, [[10.], [12.], [8.], [7., 0.]])
+
+    def test_transverse_mass(self):
+        # back-to-back pair without missing pT: mT = mjj; adding missing pT along x raises it
+        self.assertAlmostEqual(radius.transverse_mass(0., 0., 0., 200., 0., 0.), 200.)
+        self.assertGreater(radius.transverse_mass(0., 0., 0., 200., 50., 0.), 200.)
 
 
 if __name__ == '__main__':

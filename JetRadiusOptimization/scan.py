@@ -3,8 +3,9 @@
 Reads events.root and Meta.pkl from a model directory made by run_model and
 writes JetRadius.pkl (JetRadiusDH.pkl with --dh-only) next to them: the model metadata, one row of metrics
 per (event, truth jet, truth radius, radius), one row per event and radius for
-the dijet system, and one row per dark quark for the shape of the dark-hadron
-shower around it, as defined in radius.py.
+the dijet system (with --dh-only only the dark-hadron jets), one row per dark quark
+for the shape of the dark-hadron shower around it, and one row per event for the
+two dark-quark showers (mT, mjj), as defined in radius.py.
 
     python3 JetRadiusOptimization/scan.py -d models/<model>
     python3 JetRadiusOptimization/scan.py -d models/<model> --truth-radii $(seq 0.2 0.2 2.0)
@@ -16,7 +17,8 @@ import pickle
 import numpy as np
 from magiconfig import ArgumentParser, ArgumentDefaultsRawHelpFormatter
 
-from radius import PT_MIN, check_clustering, dark_hadron_validation, dark_quark_shapes, event_scan, load, radius_scan
+from radius import (PT_MIN, check_clustering, dark_hadron_validation, dark_quark_shapes, event_scan, invisible_parts, load,
+                    radius_scan, shower_masses)
 
 ALWAYS_RADII = (0.8, 1.0)
 
@@ -30,6 +32,7 @@ if __name__ == "__main__":
     parser.add_argument("--quark-max-dr", type=float, default=None, help="for the shower around the dark quarks: drop dark hadrons farther than this from both dark quarks (default: keep all)")
     parser.add_argument("--shape-radii", type=float, nargs="+", default=np.round(np.arange(0.1, 2.05, 0.1), 1).tolist(), help="initial-quark profile radii, independent of both clustering grids")
     parser.add_argument("--dh-only", action="store_true", help="study R_DH only: quark profiles and DH-jet validation, without visible jets or mass diagnostics")
+    parser.add_argument("-o", "--output", default=None, help="output file (default: JetRadius.pkl, or JetRadiusDH.pkl with --dh-only, in the model directory)")
     parser.add_argument("-n", "--max-events", type=int, default=None, help="number of events")
     parser.add_argument("--check-clustering", action="store_true", help="first compare our R = 0.8 clustering with the stored GenFatJet and DarkHadronJet")
     args = parser.parse_args()
@@ -54,6 +57,7 @@ if __name__ == "__main__":
                 continue
             print(jets, check_clustering(events, candidates, jets))
 
+    invisible = invisible_parts(events, model)
     dh_jets, quark_matches = dark_hadron_validation(
         events, model["darkQuarkIDs"], args.truth_radii, profile_fractions, args.pt_min, args.quark_max_dr)
     output = {
@@ -66,6 +70,7 @@ if __name__ == "__main__":
         "quark_max_dr": args.quark_max_dr,
         "shape_radii": args.shape_radii,
         "profile_fractions": profile_fractions,
+        "showers": shower_masses(events, model["darkQuarkIDs"], invisible, args.quark_max_dr),
         "quarks": dark_quark_shapes(events, model["darkQuarkIDs"], args.shape_radii, args.quark_max_dr, visible=True),
         "dh_jets": dh_jets,
         "quark_matches": quark_matches,
@@ -73,7 +78,8 @@ if __name__ == "__main__":
     if not args.dh_only:
         output["metrics"] = radius_scan(events, args.radii, truth_radii=args.truth_radii,
                                         pt_min=args.pt_min, min_containment=args.min_containment)
-        output["events"] = event_scan(events, args.radii, args.truth_radii, pt_min=args.pt_min)
-    filename = "JetRadiusDH.pkl" if args.dh_only else "JetRadius.pkl"
-    with open(os.path.join(args.dir, filename), "wb") as out:
+    output["events"] = event_scan(events, [] if args.dh_only else args.radii, args.truth_radii, pt_min=args.pt_min,
+                                  invisible=invisible)
+    filename = args.output or os.path.join(args.dir, "JetRadiusDH.pkl" if args.dh_only else "JetRadius.pkl")
+    with open(filename, "wb") as out:
         pickle.dump(output, out)

@@ -52,6 +52,10 @@ For truth jets (all dark hadrons, including the stable ones) mjj is the
 reference: it approaches the mediator mass when R_DH holds the whole shower.
 For the two leading visible jets it also stores the soft-drop mass (CMS
 settings: beta = 0, z_cut = 0.1, R0 = R), to compare with the dark-hadron mass.
+For truth jets mt uses only the visible parts of the dark hadrons (invisible_parts:
+stable dark hadrons, and the stable descendants of those decaying to dark
+hadrons) and their invisible parts as missing pT; shower_masses gives the same
+mt and mjj for the two dark-quark showers, independent of R_DH.
 
 check_clustering compares our clustering with the stored GenFatJet and
 DarkHadronJet (scan.py --check-clustering).
@@ -65,7 +69,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from common import DelphesSchema2, get_constituents_kernel, load_events
-from darkancestry import dark_hadron_ancestry
+from darkancestry import dark_hadron_ancestry, genparticle_index
 from DS_observables import calc_axis1_axis2, calculate_girth, calculate_ptD, radius_percentile
 
 # same as GenFatJet and DarkHadronJet in cards/delphes_card_CMS.tcl
@@ -239,14 +243,14 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None, visible=False):
 
     Every dark hadron (DarkHadronCandidate, stable ones included) is assigned to the nearer dark quark in (eta, phi),
     and dropped if max_dr is given and both quarks are farther. One row per dark quark: its pt and eta; n_dh, the number
-    of its dark hadrons; r90, r95, r99, the radius around the quark containing that percentage of their pT; psi_<r>, the
+    of its dark hadrons; mass, the invariant mass of their summed four-momenta (0 for an empty shower); r90, r95, r99, the radius around the quark containing that percentage of their pT; psi_<r>, the
     integrated jet shape Psi(r). With visible=True also vis_r90, vis_r95, vis_r99: the same radii for the visible
     descendants (GenCandidate, darkancestry) of the quark's dark hadrons. Events without exactly two such quarks are skipped.
     """
     event_ids, quarks, hadrons, assignment = dark_quark_assignment(events, quark_ids, max_dr)
     vis_names = tuple(f"vis_r{pct}" for pct in SHAPE_PCTS) if visible else ()
     if not len(event_ids):
-        names = ("event", "quark", "pt", "eta", "n_dh", "r90", "r95", "r99") + vis_names
+        names = ("event", "quark", "pt", "eta", "n_dh", "mass", "r90", "r95", "r99") + vis_names
         return {k: np.array([], dtype=float) for k in names + tuple(f"psi_{r}" for r in radii)}
     constituents = ak.concatenate([hadrons[assignment == k][:, None] for k in (0, 1)], axis=1)
     shapes = jet_shapes(jet_records(constituents, axis=quarks), radii)
@@ -256,6 +260,7 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None, visible=False):
         "pt": ak.flatten(quarks.pt),
         "eta": ak.flatten(quarks.eta),
         "n_dh": ak.flatten(ak.num(constituents, axis=-1)),
+        "mass": ak.flatten(ak.sum(constituents, axis=-1).mass),
     }
     columns.update({k: np.ravel(v) for k, v in shapes.items() if k in ("r90", "r95", "r99") or k.startswith("psi_")})
     if visible:
@@ -272,6 +277,10 @@ def dark_quark_shapes(events, quark_ids, radii=(), max_dr=None, visible=False):
 
 def shower_match_metrics(pt, assignment, jets):
     """Match two fixed shower sets to DH jets by maximum total shared scalar pT.
+
+    Per shower: capture = shared pT / shower pT, purity = shared pT / jet pT,
+    quality = capture * purity (0 if unmatched) and iou = shared pT / pT(shower | jet),
+    all with scalar dark-hadron pT.
 
     Zero-overlap matches count as unmatched. Empty reference showers have undefined
     capture; nonempty unmatched showers have zero capture. Assignment -1 is allowed.
@@ -292,9 +301,11 @@ def shower_match_metrics(pt, assignment, jets):
         if j >= 0 and overlap[k, j] <= 0:
             j = -1
         capture = overlap[k, j] / total[k] if j >= 0 else (0.0 if total[k] > 0 else np.nan)
+        iou = overlap[k, j] / (total[k] + jet_pt[j] - overlap[k, j]) if j >= 0 else (0.0 if total[k] > 0 else np.nan)
         rows.append(dict(quark=k, jet=j, matched=int(j >= 0), shower_pt=total[k],
-                         capture=capture, missed=1 - capture,
+                         capture=capture, missed=1 - capture, iou=iou,
                          purity=overlap[k, j] / jet_pt[j] if j >= 0 else np.nan,
+                         quality=capture * overlap[k, j] / jet_pt[j] if j >= 0 else capture,
                          n_contributing_jets=int(np.count_nonzero(overlap[k] > 0)),
                          shared_best_jet=int(shared_best)))
     return rows
@@ -311,7 +322,7 @@ def dark_hadron_validation(events, quark_ids, truth_radii, profile_fractions, pt
     jet_columns = ("event", "jet", "truth_radius", "pt", "eta", "sumpt", "outside_fraction",
                    "r90", "r95", "r99") + tuple(f"psi_{x}" for x in profile_fractions)
     match_columns = ("event", "quark", "truth_radius", "pt", "eta", "jet", "matched", "shower_pt",
-                     "capture", "missed", "purity", "axis_dr", "n_contributing_jets", "shared_best_jet")
+                     "capture", "missed", "iou", "purity", "quality", "axis_dr", "n_contributing_jets", "shared_best_jet")
     jet_rows, match_rows = [], []
     if len(event_ids):
         for r in truth_radii:
@@ -381,7 +392,72 @@ def radius_scan(events, radii, truth_radii=(0.8,), pt_min=PT_MIN, min_containmen
     return {c: np.array([row[c] for row in rows], dtype=float) for c in COLUMNS}
 
 
-EVENT_COLUMNS = ("event", "truth", "radius", "n_jets", "mjj", "mt", "msd1", "msd2")
+def invisible_parts(events, model):
+    """Invisible four-momentum of every dark hadron (DarkHadronCandidate), as [event][hadron] fields px, py, pz, E.
+
+    A dark hadron that is itself stable (model["stableIDs"], e.g. the stable dark pion 4900210), or whose daughters
+    are all stable (invisible pi_v -> 51 51), is invisible as a whole. A dark hadron that decays to dark hadrons
+    (rho_v -> pi_v pi_v, or the 3-body rho_v -> pi_v(stable) q qbar) is followed down its decay chain: its invisible
+    part is the sum of its stable descendants. Dark hadrons decaying to Standard Model particles are visible (zero).
+    """
+    stable = {abs(int(x)) for x in model["stableIDs"]}
+    dark = {abs(int(x)) for x in model["darkHadronIDs"]} - stable
+    gen, hadrons = events.GenParticle, events.DarkHadronCandidate
+    index = genparticle_index(hadrons.fUniqueID, gen.fUniqueID)
+    offsets = np.concatenate([[0], np.cumsum(ak.to_numpy(ak.num(gen)))])
+    pid = np.abs(ak.to_numpy(ak.flatten(gen.PID)))
+    d1, d2 = (ak.to_numpy(ak.flatten(gen[d])) for d in ("D1", "D2"))
+    p4 = np.stack([ak.to_numpy(ak.flatten(gen[f])).astype(float) for f in ("Px", "Py", "Pz", "E")], axis=1)
+
+    def leaves(i, first, depth=0):
+        """Global indices of the invisible parts of particle i (event offset first); [i] if all of it."""
+        if pid[i] in stable:
+            return [i]
+        if d1[i] < 0 or depth > 10:
+            return []
+        kids = range(first + d1[i], first + d2[i] + 1)
+        if all(pid[k] in stable for k in kids):
+            return [i]
+        return [k for kid in kids if pid[kid] in stable or pid[kid] in dark
+                for k in ([kid] if pid[kid] in stable else leaves(kid, first, depth + 1))]
+
+    event_of = np.repeat(np.arange(len(index)), ak.to_numpy(ak.num(index)))
+    parts = np.zeros((len(event_of), 4))
+    for n, (e, i) in enumerate(zip(event_of, ak.to_numpy(ak.flatten(index)))):
+        found = leaves(offsets[e] + i, offsets[e])
+        if found:
+            parts[n] = p4[found].sum(axis=0)
+    counts = ak.num(index)
+    return ak.zip({f: ak.unflatten(parts[:, k], counts) for k, f in enumerate(("px", "py", "pz", "E"))})
+
+
+def transverse_mass(px, py, pz, energy, met_x, met_y):
+    """mT of a system (summed four-momentum) with the missing pT, CMS semi-visible jet definition."""
+    m2 = np.maximum(energy**2 - px**2 - py**2 - pz**2, 0)
+    e_t = np.sqrt(m2 + px**2 + py**2)
+    return np.sqrt(np.maximum(m2 + 2 * (e_t * np.hypot(met_x, met_y) - px * met_x - py * met_y), 0))
+
+
+def shower_masses(events, quark_ids, invisible, max_dr=None):
+    """Per event, the two dark-quark showers (dark hadrons assigned to the nearer dark quark) as two jets:
+    mjj of all their dark hadrons, and mt of their visible parts with the missing pT of all invisible parts
+    (invisible_parts) of the event, the R_DH-independent reference for the dark-hadron jets' mT."""
+    event_ids, _, hadrons, assignment = dark_quark_assignment(events, quark_ids, max_dr)
+    if not len(event_ids):
+        return {k: np.array([], dtype=float) for k in ("event", "mt", "mjj")}
+    inv = invisible[event_ids]
+    fields = {"px": "Px", "py": "Py", "pz": "Pz", "E": "E"}
+    total = {f: ak.sum(hadrons[F][assignment >= 0], axis=-1) for f, F in fields.items()}
+    vis = {f: ak.sum((hadrons[F] - inv[f])[assignment >= 0], axis=-1) for f, F in fields.items()}
+    met_x, met_y = ak.sum(inv.px, axis=-1), ak.sum(inv.py, axis=-1)
+    m2 = total["E"] ** 2 - total["px"] ** 2 - total["py"] ** 2 - total["pz"] ** 2
+    columns = {"event": event_ids, "mjj": np.sqrt(np.maximum(m2, 0)),
+               "mt": transverse_mass(vis["px"], vis["py"], vis["pz"], vis["E"], met_x, met_y)}
+    return {k: ak.to_numpy(v).astype(float) for k, v in columns.items()}
+
+
+EVENT_COLUMNS = ("event", "truth", "radius", "n_jets", "n_dh", "pt1", "pt2", "eta1", "eta2", "deta12", "mjj",
+                 "met", "mt", "dphi_min", "msd1", "msd2")
 # soft drop as in CMS (modified mass-drop tagger): beta = 0, z_cut = 0.1, R0 = the jet radius
 SOFTDROP = {"beta": 0, "symmetry_cut": 0.1}
 
@@ -396,28 +472,49 @@ def softdrop_mass(constituents, radius):
     return ak.unflatten(groomed.msoftdrop, ak.num(constituents, axis=1))
 
 
-def event_scan(events, radii, truth_radii=(), pt_min=PT_MIN):
-    """Per event, for the two leading jets (by pT): the dijet mass mjj and, for visible jets,
-    the transverse mass mt and each jet's soft-drop mass msd1, msd2. Visible jets at each
-    radius, truth (dark-hadron) jets at each truth radius (truth = 1; no mt or soft drop).
-    Missing jets give NaN.
+def event_scan(events, radii, truth_radii=(), pt_min=PT_MIN, invisible=None):
+    """Per event, for the two leading jets (by pT): their pT and eta (pt1, pt2, eta1, eta2), |eta1 - eta2|
+    (deta12) and the dijet mass mjj; for visible jets also the generator-level missing pT (met, the same on
+    every visible row of an event), the transverse mass mt, the smallest |dphi| between the missing pT and
+    the two leading jets (dphi_min) and each jet's soft-drop mass msd1, msd2. Visible jets at each
+    radius, truth (dark-hadron) jets at each truth radius (truth = 1; no soft drop). With invisible
+    (invisible_parts), truth rows also have the dark-hadron-level mt: the two leading dark-hadron jets (all
+    dark hadrons, ordered by pT) with only the visible parts of their dark hadrons, and as missing pT (met)
+    the sum of the invisible parts of all dark hadrons of the event.
+    Also n_jets, the number of jets above pt_min, and n_dh, the event's number of dark hadrons
+    (DarkHadronCandidate, stable ones included; the same on every row of an event). Missing jets give NaN.
     """
     met = events.GenMissingET[:, 0]
     met_x, met_y = met.MET * np.cos(met.Phi), met.MET * np.sin(met.Phi)
     columns = {c: [] for c in EVENT_COLUMNS}
+    n_dh = ak.num(events.DarkHadronCandidate)
+    if invisible is not None:
+        inv_x, inv_y = ak.sum(invisible.px, axis=-1), ak.sum(invisible.py, axis=-1)
+        visible_dh = {f: events.DarkHadronCandidate[F] - invisible[f] for f, F in (("px", "Px"), ("py", "Py"), ("pz", "Pz"), ("E", "E"))}
     for is_truth, rs in ((0, radii), (1, truth_radii)):
         particles = events.DarkHadronCandidate if is_truth else events.GenCandidate
         for r in rs:
-            constituents = gather(particles, cluster(particles, r, pt_min))
+            indices = cluster(particles, r, pt_min)
+            constituents = gather(particles, indices)
             jets = ak.sum(constituents, axis=-1)
             order = ak.argsort(jets.pt, ascending=False)
             lead = ak.pad_none(jets[order][:, :2], 2, axis=1)
             jj = lead[:, 0] + lead[:, 1]
             values = {"event": np.arange(len(events)), "truth": np.full(len(events), is_truth),
-                      "radius": np.full(len(events), r), "n_jets": ak.num(jets), "mjj": jj.mass}
+                      "radius": np.full(len(events), r), "n_jets": ak.num(jets), "n_dh": n_dh, "mjj": jj.mass,
+                      "pt1": lead[:, 0].pt, "pt2": lead[:, 1].pt, "eta1": lead[:, 0].eta, "eta2": lead[:, 1].eta,
+                      "deta12": abs(lead[:, 0].eta - lead[:, 1].eta)}
+            if is_truth and invisible is not None:
+                two = ak.num(jets) >= 2
+                vis = {f: ak.sum(ak.sum(gather(v, indices[order][:, :2]), axis=-1), axis=-1) for f, v in visible_dh.items()}
+                mt = transverse_mass(vis["px"], vis["py"], vis["pz"], vis["E"], inv_x, inv_y)
+                values["mt"] = ak.where(two, mt, np.nan)
+                values["met"] = np.hypot(inv_x, inv_y)
             if not is_truth:
-                e_t = np.sqrt(jj.mass**2 + jj.pt**2)
-                values["mt"] = np.sqrt(np.maximum(jj.mass**2 + 2 * (e_t * met.MET - jj.px * met_x - jj.py * met_y), 0))
+                values["met"] = met.MET
+                dphi = [abs((lead[:, k].phi - met.Phi + np.pi) % (2 * np.pi) - np.pi) for k in (0, 1)]
+                values["dphi_min"] = np.fmin(ak.fill_none(dphi[0], np.nan), ak.fill_none(dphi[1], np.nan))
+                values["mt"] = transverse_mass(jj.px, jj.py, jj.pz, jj.energy, met_x, met_y)
                 msd = ak.pad_none(softdrop_mass(constituents[order][:, :2], r), 2, axis=1)
                 values["msd1"], values["msd2"] = msd[:, 0], msd[:, 1]
             for c in EVENT_COLUMNS:
